@@ -1,0 +1,602 @@
+********Simple chatbot**********
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
+import torch
+
+# --- Configuration & Model Loading ---
+class ChatRequest(BaseModel):
+    message: str
+
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- Load Model and Tokenizer on Startup ---
+print("Loading base model...")
+base_model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+base_model = AutoModelForCausalLM.from_pretrained(
+    base_model_name,
+    device_map="auto",
+    torch_dtype=torch.float16,
+    offload_folder="offload"  # ✅ allow offloading to disk
+)
+print("Base model loaded.")
+
+print("Loading tokenizer...")
+tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+tokenizer.pad_token = tokenizer.eos_token
+tokenizer.padding_side = "right"
+print("Tokenizer loaded.")
+
+print("Loading LoRA adapter...")
+adapter_path = "my-tinyllama-adapter"
+model = PeftModel.from_pretrained(
+    base_model,
+    adapter_path,
+    offload_folder="offload"  # ✅ offload adapter too
+)
+model.eval()
+print("LoRA adapter loaded. Model is ready for requests.")
+
+# --- API Endpoint for Chatbot ---
+@app.post("/generate")
+async def generate_response(request: ChatRequest):
+    try:
+        prompt = f"### Question:{request.message}\n### Answer:"
+        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+
+        with torch.no_grad():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=150,
+                do_sample=True,
+                top_p=0.9,
+                temperature=0.7,
+                pad_token_id=tokenizer.eos_token_id
+            )
+
+        full_response = tokenizer.decode(outputs[0], skip_special_tokens=False)
+
+        # --- Improved Cleaning ---
+        answer_marker = "### Answer:"
+        if answer_marker in full_response:
+            answer_part = full_response.split(answer_marker, 1)[1]
+        else:
+            answer_part = full_response
+
+        stop_markers = [tokenizer.eos_token, "### Question:"]
+        first_stop_index = min(
+            (answer_part.find(m) for m in stop_markers if m in answer_part),
+            default=len(answer_part)
+        )
+        final_answer = answer_part[:first_stop_index].strip()
+
+        return {"success": True, "data": {"response": final_answer}}
+
+    except Exception as e:
+        print(f"An error occurred during response generation: {e}")
+        raise HTTPException(status_code=500, detail="An internal error occurred while generating the model response.")
+
+# Run with:
+# uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+
+
+
+
+
+******************** Multilungal Chatbot ***************************
+
+# main.py
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
+from langdetect import detect, DetectorFactory
+from deep_translator import GoogleTranslator
+import torch
+
+# Make langdetect deterministic
+DetectorFactory.seed = 0
+
+# ---------- Request Model ----------
+class ChatRequest(BaseModel):
+    message: str  # user message in any language
+
+# ---------- FastAPI App ----------
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # tighten for production
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------- Translation helpers ----------
+def detect_lang_safe(text: str, fallback: str = "en") -> str:
+    try:
+        lang = detect(text)
+        return lang or fallback
+    except Exception:
+        return fallback
+
+def to_english(text: str, source_lang: str) -> str:
+    if source_lang == "en":
+        return text
+    try:
+        return GoogleTranslator(source=source_lang, target="en").translate(text)
+    except Exception:
+        return text
+
+def from_english(text: str, target_lang: str) -> str:
+    if target_lang == "en":
+        return text
+    try:
+        return GoogleTranslator(source="en", target=target_lang).translate(text)
+    except Exception:
+        return text
+
+# ---------- Load Base Model + LoRA ----------
+print("Loading base model...")
+base_model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+
+# Force CPU to avoid CUDA/8-bit issues
+base_model = AutoModelForCausalLM.from_pretrained(
+    base_model_name,
+    device_map={"": "cpu"},
+    torch_dtype=torch.float32,
+    low_cpu_mem_usage=True
+)
+print("Base model loaded.")
+
+print("Loading tokenizer...")
+tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+tokenizer.pad_token = tokenizer.eos_token
+tokenizer.padding_side = "right"
+print("Tokenizer loaded.")
+
+print("Loading LoRA adapter...")
+adapter_path = "my-tinyllama-adapter"
+
+model = PeftModel.from_pretrained(
+    base_model,
+    adapter_path,
+    device_map={"": "cpu"}
+)
+model.eval()
+print("LoRA adapter loaded. Model is ready for requests.")
+
+# ---------- API ----------
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.post("/generate")
+async def generate_response(request: ChatRequest):
+    try:
+        original_text = request.message.strip()
+        if not original_text:
+            raise HTTPException(status_code=400, detail="Empty message.")
+
+        # 1) Detect language
+        src_lang = detect_lang_safe(original_text)
+
+        # 2) Translate input to English
+        english_query = to_english(original_text, src_lang)
+
+        # 3) Build prompt & generate
+        prompt = f"### Question:{english_query}\n### Answer:"
+        inputs = tokenizer(prompt, return_tensors="pt").to("cpu")
+
+        with torch.no_grad():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=200,
+                do_sample=True,
+                top_p=0.9,
+                temperature=0.7,
+                eos_token_id=tokenizer.eos_token_id,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+
+        # Decode and extract answer
+        full_text = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        answer_marker = "### Answer:"
+        if answer_marker in full_text:
+            answer_part = full_text.split(answer_marker, 1)[1]
+        else:
+            answer_part = full_text.replace(prompt, "")
+        final_answer_en = answer_part.strip()
+
+        # 4) Translate back to original language
+        final_answer = from_english(final_answer_en, src_lang)
+
+        return {
+            "success": True,
+            "data": {"response": final_answer},
+            "meta": {"detected_language": src_lang}
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error during generation: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="An internal error occurred while generating the response."
+        )
+
+# Run:
+# uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+
+
+
+
+************************** Optimized Code *******************************
+
+# main.py
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
+from langdetect import detect, DetectorFactory
+from deep_translator import GoogleTranslator
+import torch
+import functools
+import os
+
+# ---- Performance knobs (CPU) ----
+# Limit PyTorch threads on Windows CPU to reduce context switching
+torch.set_num_threads(max(1, os.cpu_count() // 2))
+
+# Make langdetect deterministic
+DetectorFactory.seed = 0
+
+# ---------- Request Model ----------
+class ChatRequest(BaseModel):
+    message: str  # user message in any language
+
+# ---------- FastAPI App ----------
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # tighten for production
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------- Translation helpers with caching ----------
+@functools.lru_cache(maxsize=512)
+def detect_lang_safe(text: str, fallback: str = "en") -> str:
+    try:
+        lang = detect(text)
+        return lang or fallback
+    except Exception:
+        return fallback
+
+@functools.lru_cache(maxsize=1024)
+def to_english(text: str, source_lang: str) -> str:
+    if source_lang == "en":
+        return text
+    try:
+        return GoogleTranslator(source=source_lang, target="en").translate(text)
+    except Exception:
+        return text  # fallback
+
+@functools.lru_cache(maxsize=1024)
+def from_english(text: str, target_lang: str) -> str:
+    if target_lang == "en":
+        return text
+    try:
+        return GoogleTranslator(source="en", target=target_lang).translate(text)
+    except Exception:
+        return text  # fallback
+
+# ---------- Load Base Model + LoRA once ----------
+print("Loading base model...")
+base_model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+
+# Force CPU if no CUDA; keep memory low
+use_cuda = torch.cuda.is_available()
+base_model = AutoModelForCausalLM.from_pretrained(
+    base_model_name,
+    device_map="auto" if use_cuda else {"": "cpu"},
+    torch_dtype=torch.float16 if use_cuda else torch.float32,
+    low_cpu_mem_usage=True
+)
+device = next(base_model.parameters()).device
+print(f"Base model loaded on {device}.")
+
+print("Loading tokenizer...")
+tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+tokenizer.pad_token = tokenizer.eos_token
+tokenizer.padding_side = "right"
+print("Tokenizer loaded.")
+
+# LoRA load options:
+# - CPU-only recommended (device_map=None) to avoid offload errors.
+# - If you WANT disk offload on CPU, set USE_OFFLOAD=1 env var.
+print("Loading LoRA adapter...")
+adapter_path = "my-tinyllama-adapter"
+
+model = base_model  # default to base model; swap to PEFT below if ok
+try:
+    use_offload = os.getenv("USE_OFFLOAD", "0") == "1"
+    if use_offload:
+        offload_dir = os.getenv("OFFLOAD_DIR", "offload")
+        os.makedirs(offload_dir, exist_ok=True)
+        model = PeftModel.from_pretrained(
+            base_model,
+            adapter_path,
+            device_map="auto",        # allow accelerate to manage placement
+            offload_folder=offload_dir,
+            torch_dtype=torch.float32 # CPU-friendly
+        )
+    else:
+        # CPU-safe: load entire PEFT on a single device (no sharding)
+        model = PeftModel.from_pretrained(
+            base_model,
+            adapter_path,
+            device_map=None,          # <--- key change to avoid offload error
+            torch_dtype=torch.float32
+        )
+    print("LoRA adapter loaded.")
+except Exception as e:
+    # Graceful fallback to base model if adapter missing or incompatible
+    print(f"Warning: Failed to load LoRA adapter at '{adapter_path}'. "
+          f"Falling back to base model. Details: {e}")
+
+model.eval()
+model_device = next(model.parameters()).device
+print(f"Model is ready on {model_device}.")
+
+# ---------- API ----------
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.post("/generate")
+async def generate_response(request: ChatRequest):
+    original_text = request.message.strip()
+    if not original_text:
+        raise HTTPException(status_code=400, detail="Empty message.")
+
+    try:
+        # 1) Detect language
+        src_lang = detect_lang_safe(original_text)
+
+        # 2) Translate input to English
+        english_query = to_english(original_text, src_lang)
+
+        # 3) Build prompt & generate
+        # Keep prompt minimal for speed
+        prompt = f"### Question: {english_query}\n### Answer:"
+        inputs = tokenizer(prompt, return_tensors="pt", padding=True).to(model_device)
+
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=150,
+                do_sample=False,          # Faster + deterministic on CPU
+                eos_token_id=tokenizer.eos_token_id,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+
+        # Decode and extract answer
+        full_text = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        answer_marker = "### Answer:"
+        answer_part = full_text.split(answer_marker, 1)[-1].strip()
+        final_answer_en = answer_part or "I couldn’t generate a response."
+
+        # 4) Translate back to original language
+        final_answer = from_english(final_answer_en, src_lang)
+
+        return {
+            "success": True,
+            "data": {"response": final_answer},
+            "meta": {
+                "detected_language": src_lang,
+                "using_lora": isinstance(model, PeftModel)
+            }
+        }
+
+    except Exception as e:
+        print(f"Error during generation: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal error while generating the response."
+        )
+
+# Run:
+# uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+
+
+
+
+
+
+
+
+
+
+
+
+******************************** Multilingual Offline Chatbot *********************************
+
+# main.py (Offline Multilingual Chatbot)
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from transformers import AutoModelForCausalLM, AutoTokenizer, M2M100ForConditionalGeneration, M2M100Tokenizer
+from peft import PeftModel
+from langdetect import detect, DetectorFactory
+import torch
+import functools
+import os
+
+# ---- Performance knobs (CPU) ----
+torch.set_num_threads(max(1, os.cpu_count() // 2))
+
+# Make langdetect deterministic
+DetectorFactory.seed = 0
+
+# ---------- Request Model ----------
+class ChatRequest(BaseModel):
+    message: str  # user message in any language
+
+
+# ---------- FastAPI App ----------
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # tighten for production
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------- Load Translation Model (Offline) ----------
+print("Loading translation model (M2M100)...")
+m2m_model_id = "facebook/m2m100_418M"
+m2m_tokenizer = M2M100Tokenizer.from_pretrained(m2m_model_id)
+m2m_model = M2M100ForConditionalGeneration.from_pretrained(m2m_model_id)
+
+# Place on GPU if available
+use_cuda = torch.cuda.is_available()
+model_device = torch.device("cuda" if use_cuda else "cpu")
+m2m_model = m2m_model.to(model_device)
+print(f"Translation model ready on {model_device}.")
+
+# ---------- Translation helpers ----------
+@functools.lru_cache(maxsize=512)
+def detect_lang_safe(text: str, fallback: str = "en") -> str:
+    try:
+        return detect(text) or fallback
+    except Exception:
+        return fallback
+
+def translate(text: str, src_lang: str, tgt_lang: str) -> str:
+    try:
+        if src_lang == tgt_lang:
+            return text
+        m2m_tokenizer.src_lang = src_lang
+        encoded = m2m_tokenizer(text, return_tensors="pt").to(model_device)
+        forced_bos_token_id = m2m_tokenizer.lang_code_to_id[tgt_lang]
+        generated = m2m_model.generate(**encoded, forced_bos_token_id=forced_bos_token_id, max_new_tokens=200)
+        return m2m_tokenizer.decode(generated[0], skip_special_tokens=True)
+    except Exception as e:
+        print(f"⚠️ Translation failed: {e}")
+        return text
+
+def to_english(text: str, src_lang: str) -> str:
+    return translate(text, src_lang, "en")
+
+def from_english(text: str, tgt_lang: str) -> str:
+    return translate(text, "en", tgt_lang)
+
+
+# ---------- Load Base LLM (TinyLlama + LoRA) ----------
+print("Loading base chatbot model...")
+base_model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+
+base_model = AutoModelForCausalLM.from_pretrained(
+    base_model_name,
+    device_map="auto" if use_cuda else {"": "cpu"},
+    torch_dtype=torch.float16 if use_cuda else torch.float32,
+    low_cpu_mem_usage=True
+)
+device = next(base_model.parameters()).device
+print(f"Base model loaded on {device}.")
+
+print("Loading tokenizer...")
+tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+tokenizer.pad_token = tokenizer.eos_token
+tokenizer.padding_side = "right"
+print("Tokenizer ready.")
+
+print("Loading LoRA adapter...")
+adapter_path = "my-tinyllama-adapter"
+model = base_model
+try:
+    model = PeftModel.from_pretrained(base_model, adapter_path, device_map=None, torch_dtype=torch.float32)
+    print("LoRA adapter loaded.")
+except Exception as e:
+    print(f"⚠️ Failed to load LoRA adapter. Using base model. {e}")
+
+model.eval()
+model_device = next(model.parameters()).device
+print(f"Chatbot model is ready on {model_device}.")
+
+
+# ---------- API ----------
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.post("/generate")
+async def generate_response(request: ChatRequest):
+    original_text = request.message.strip()
+    if not original_text:
+        raise HTTPException(status_code=400, detail="Empty message.")
+
+    try:
+        # 1) Detect language
+        src_lang = detect_lang_safe(original_text)
+
+        # 2) Translate input to English
+        english_query = to_english(original_text, src_lang)
+
+        # 3) Build prompt & generate response
+        prompt = f"### Question: {english_query}\n### Answer:"
+        inputs = tokenizer(prompt, return_tensors="pt", padding=True).to(model_device)
+
+        with torch.inference_mode():
+            outputs = model.generate(
+                **inputs,
+                max_new_tokens=150,
+                do_sample=False,
+                eos_token_id=tokenizer.eos_token_id,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+
+        # Decode English answer
+        full_text = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        answer_marker = "### Answer:"
+        final_answer_en = full_text.split(answer_marker, 1)[-1].strip() or "I couldn’t generate a response."
+
+        # 4) Translate back to original language
+        final_answer = from_english(final_answer_en, src_lang)
+
+        return {
+            "success": True,
+            "data": {"response": final_answer},
+            "meta": {"detected_language": src_lang, "using_lora": isinstance(model, PeftModel)}
+        }
+
+    except Exception as e:
+        print(f"❌ Error during generation: {e}")
+        raise HTTPException(status_code=500, detail="Internal error while generating the response.")
+
+
+# Run with:
+# uvicorn main:app --host 0.0.0.0 --port 8000 --reload
